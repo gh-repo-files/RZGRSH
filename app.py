@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS giveaways (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     token        TEXT UNIQUE,
     admin_token  TEXT UNIQUE,
+    owner_device TEXT,
     title        TEXT,
     description  TEXT,
     prize        TEXT,
@@ -117,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_banned_gid       ON banned(giveaway_id, device_id
 EXPECTED_COLUMNS = {
     "giveaways": {
         "id": "INTEGER", "token": "TEXT", "admin_token": "TEXT",
+        "owner_device": "TEXT",
         "title": "TEXT", "description": "TEXT", "prize": "TEXT",
         "prize_count": "INTEGER DEFAULT 1", "end_time": "TEXT",
         "button_text": "TEXT", "image": "TEXT", "created_at": "TEXT",
@@ -356,7 +358,7 @@ h2::before{content:'// ';color:var(--red);font-family:var(--mono)}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;
 overflow:hidden;transition:border-color .15s,transform .15s}
 .card:hover{border-color:var(--red-dim);transform:translateY(-2px)}
-.card-img{width:100%;height:150px;object-fit:cover;display:block;background:var(--card2)}
+.card-img{width:100%;height:150px;object-fit:contain;display:block;background:var(--card2)}
 .noimg{width:100%;height:150px;display:flex;align-items:center;justify-content:center;
 color:#333;background:repeating-linear-gradient(45deg,#0d0d10,#0d0d10 10px,#101014 10px,#101014 20px);
 font-family:var(--mono);font-size:12px;letter-spacing:2px}
@@ -575,6 +577,8 @@ T_GIVEAWAY = """
 <div class="notice notice-gray">Вы участвуете в розыгрыше «{{ r.get('title') }}»</div>
 {% elif r.get('finished') %}
 <div class="notice notice-gray">Розыгрыш завершён.</div>
+{% elif is_owner %}
+<div class="notice notice-gray">Это ваш розыгрыш — организатор в нём не участвует. Ссылку для участников копируйте на странице управления.</div>
 {% else %}
 <div class="form-card">
   <h2>Участие</h2>
@@ -689,6 +693,7 @@ T_MANAGE = """
     <button class="btn btn-primary btn-inline" type="button" onclick="copyTo('plink')">Скопировать ссылку</button>
   </div>
   <p class="mut" style="margin-top:8px">Участники попадают в розыгрыш только по этой ссылке. С главной сайта участвовать нельзя.</p>
+  <p class="mut" style="margin-top:4px">Организатор не может участвовать в собственном розыгрыше — браузер этого устройства распознаётся и не пускает в игру.</p>
 </div>
 
 <h2>Статистика</h2>
@@ -838,7 +843,9 @@ def page(body_template, page_title="", **ctx):
 @app.route("/")
 def index():
     conn = get_db()
-    rows = conn.execute("SELECT * FROM giveaways ORDER BY id DESC").fetchall()
+    # показываем только розыгрыши, созданные с этого устройства (устройство = аккаунт)
+    rows = conn.execute("SELECT * FROM giveaways WHERE owner_device=? ORDER BY id DESC",
+                        (g.device,)).fetchall()
     items = []
     for row in rows:
         d = to_dict(row)
@@ -863,10 +870,10 @@ def create():
     token = secrets.token_urlsafe(12)
     admin_token = secrets.token_urlsafe(18)
     conn.execute(
-        "INSERT INTO giveaways (token, admin_token, title, description, prize, "
-        "prize_count, end_time, button_text, image, created_at, finished) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,0)",
-        (token, admin_token, title,
+        "INSERT INTO giveaways (token, admin_token, owner_device, title, description, "
+        "prize, prize_count, end_time, button_text, image, created_at, finished) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+        (token, admin_token, g.device, title,
          request.form.get("description", "").strip(),
          request.form.get("prize", "").strip(),
          prize_count,
@@ -912,6 +919,7 @@ def giveaway_page(token):
         d = parse_dt(safe(row, "end_time"))
         if d is not None:
             end_ts = int(d.timestamp() * 1000)
+    is_owner = bool(safe(row, "owner_device")) and safe(row, "owner_device") == g.device
     return page(T_GIVEAWAY, safe(row, "title"),
                 r=to_dict(row),
                 stats=giveaway_stats(conn, gid),
@@ -919,6 +927,7 @@ def giveaway_page(token):
                 banned=banned is not None,
                 rating=to_dict(rating),
                 end_ts=end_ts,
+                is_owner=is_owner,
                 winners=[to_dict(w) for w in winners])
 
 
@@ -931,6 +940,10 @@ def join(token):
     gid = safe(row, "id")
     if safe(row, "finished"):
         flash("Розыгрыш уже завершён — участие закрыто", "err")
+        return redirect(url_for("giveaway_page", token=token))
+    # организатор не может участвовать в своём розыгрыше
+    if safe(row, "owner_device") and safe(row, "owner_device") == g.device:
+        flash("Вы — организатор этого розыгрыша, участвовать в нём нельзя", "err")
         return redirect(url_for("giveaway_page", token=token))
     if conn.execute("SELECT 1 FROM banned WHERE giveaway_id=? AND device_id=?",
                     (gid, g.device)).fetchone():
