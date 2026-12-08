@@ -379,12 +379,24 @@ h2{font-size:16px;margin:24px 0 10px}
 h2::before{content:'// ';color:var(--red);font-family:var(--mono)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;
-overflow:hidden;transition:border-color .15s,transform .15s}
+overflow:hidden;transition:border-color .15s,transform .15s;position:relative}
 .card:hover{border-color:var(--red-dim);transform:translateY(-2px)}
-.card-img{width:100%;height:150px;object-fit:contain;display:block;background:var(--card2)}
+.card-img{width:100%;height:150px;object-fit:contain;display:block;background:var(--card2);cursor:zoom-in}
 .noimg{width:100%;height:150px;display:flex;align-items:center;justify-content:center;
 color:#333;background:repeating-linear-gradient(45deg,#0d0d10,#0d0d10 10px,#101014 10px,#101014 20px);
 font-family:var(--mono);font-size:12px;letter-spacing:2px}
+.img-expand{position:absolute;top:8px;right:8px;z-index:3;width:34px;height:34px;
+border:1px solid rgba(35,35,41,.9);border-radius:8px;background:rgba(13,13,16,.75);
+color:var(--text);font-size:18px;line-height:1;cursor:pointer;padding:0;
+display:flex;align-items:center;justify-content:center;transition:background .15s,border-color .15s}
+.img-expand:hover{background:var(--red-dim);border-color:var(--red)}
+#lb{position:fixed;inset:0;background:rgba(0,0,0,.93);z-index:100;display:none;
+align-items:center;justify-content:center;padding:16px}
+#lb.open{display:flex}
+#lb img{max-width:100%;max-height:100%;object-fit:contain}
+#lb-close{position:absolute;top:10px;right:10px;width:44px;height:44px;border:none;
+border-radius:10px;background:var(--card2);color:var(--text);font-size:22px;cursor:pointer}
+#lb-close:hover{background:var(--red-dim)}
 .card-body{padding:14px}
 .card-title{font-size:17px;font-weight:600}
 .card-desc{color:var(--muted);font-size:13px;margin:6px 0 10px;white-space:pre-line;word-break:break-word}
@@ -449,6 +461,7 @@ padding:10px 12px;margin-bottom:10px;background:var(--card2)}
 .review .who{font-size:12px;color:var(--muted);font-family:var(--mono)}
 .notice{border:1px solid var(--red);border-radius:10px;padding:12px 14px;margin:14px 0;font-size:14px}
 .notice-gray{border-color:var(--border)}
+.notice-win{border-color:var(--green);color:#b8f0cd;font-weight:600}
 .big-star-label{font-weight:600;margin:4px 0 10px}
 .stars{display:inline-flex;flex-direction:row-reverse;gap:4px;position:relative}
 .stars input{position:absolute;opacity:0;pointer-events:none}
@@ -488,6 +501,7 @@ text-transform:uppercase;border-bottom:1px solid var(--border)}
  .link-box input{min-width:0;width:100%}
  .ptable{min-width:620px}
  .bar-num{width:34px}
+ .img-expand{width:40px;height:40px}
 }
 """
 
@@ -516,7 +530,50 @@ T_BASE = """<!doctype html>
 {{ content|safe }}
 </main>
 <footer class="foot">RZGRSH — розыгрыши без регистрации</footer>
+
+<div id="lb" aria-hidden="true">
+  <img id="lb-img" alt="">
+  <button id="lb-close" type="button" title="Закрыть">✕</button>
+</div>
+
 <script>
+// полноэкранный просмотр картинок: кнопка ⛶ в углу карточки + клик по самой картинке
+(function(){
+  var lb = document.getElementById('lb');
+  var lbImg = document.getElementById('lb-img');
+  function openLB(src){
+    lbImg.src = src;
+    lb.classList.add('open');
+  }
+  function closeLB(){
+    lb.classList.remove('open');
+    lbImg.src = '';
+  }
+  lb.addEventListener('click', function(e){
+    if(e.target === lb || e.target === lbImg){ closeLB(); }
+  });
+  document.getElementById('lb-close').addEventListener('click', closeLB);
+  document.addEventListener('keydown', function(e){
+    if(e.key === 'Escape'){ closeLB(); }
+  });
+
+  document.querySelectorAll('.card-img').forEach(function(img){
+    var card = img.closest('.card');
+    if(!card || card.querySelector('.img-expand')) return;
+    var b = document.createElement('button');
+    b.className = 'img-expand';
+    b.type = 'button';
+    b.title = 'На весь экран';
+    b.textContent = '⛶';
+    b.addEventListener('click', function(ev){
+      ev.stopPropagation();
+      openLB(img.src);
+    });
+    card.appendChild(b);
+    img.addEventListener('click', function(){ openLB(img.src); });
+  });
+})();
+
 // защита от двойной отправки: после клика кнопка блокируется
 document.addEventListener('submit', function(e){
   var b = e.target.querySelector('button[type=submit]');
@@ -662,6 +719,11 @@ T_GIVEAWAY = """
 {% endif %}
 
 {% if r.get('finished') %}
+  {% if is_winner %}
+  <div class="notice notice-win">Поздравляем — вы победили в этом розыгрыше!</div>
+  {% elif joined %}
+  <div class="notice notice-gray">Вы участвовали, но не победили. Спасибо за участие!</div>
+  {% endif %}
   {% if winners %}
   <h2>Победители</h2>
   <ol class="winners">{% for w in winners %}<li>{{ w.get('name') or 'Аноним' }}</li>{% endfor %}</ol>
@@ -687,7 +749,7 @@ T_GIVEAWAY = """
   <button class="btn btn-primary btn-block" type="submit">{{ 'Обновить оценку' if rating else 'Отправить оценку' }}</button>
 </form>
 {% else %}
-<p class="mut">Оценить розыгрыш могут только участники — после вступления.</p>
+<p class="mut">Оценить розыгрыш могут только участники — после вступления. Оценку можно оставить и после завершения розыгрыша.</p>
 {% endif %}
 
 """ + PARTICIPANTS_BLOCK + REVIEWS_BLOCK + """
@@ -958,8 +1020,10 @@ def giveaway_page(token):
     if row is None:
         abort(404)
     gid = safe(row, "id")
-    joined = conn.execute("SELECT id FROM participants WHERE giveaway_id=? AND device_id=?",
-                          (gid, g.device)).fetchone()
+    joined_row = conn.execute(
+        "SELECT id FROM participants WHERE giveaway_id=? AND device_id=?",
+        (gid, g.device)).fetchone()
+    joined = joined_row is not None
     banned = conn.execute("SELECT 1 FROM banned WHERE giveaway_id=? AND device_id=?",
                           (gid, g.device)).fetchone()
     rating = conn.execute("SELECT * FROM ratings WHERE giveaway_id=? AND device_id=?",
@@ -967,6 +1031,15 @@ def giveaway_page(token):
     winners = conn.execute(
         "SELECT p.name FROM winners w JOIN participants p ON p.id=w.participant_id "
         "WHERE w.giveaway_id=? ORDER BY w.place", (gid,)).fetchall()
+    # победил ли участник с этого устройства
+    my_pid = safe(joined_row, "id") if joined else None
+    is_winner = False
+    if my_pid is not None:
+        for w in conn.execute("SELECT participant_id FROM winners WHERE giveaway_id=?",
+                              (gid,)).fetchall():
+            if to_int(safe(w, "participant_id")) == my_pid:
+                is_winner = True
+                break
     end_ts = None
     if not safe(row, "finished"):
         d = parse_dt(safe(row, "end_time"))
@@ -976,11 +1049,12 @@ def giveaway_page(token):
     return page(T_GIVEAWAY, safe(row, "title"),
                 r=to_dict(row),
                 stats=giveaway_stats(conn, gid),
-                joined=joined is not None,
+                joined=joined,
                 banned=banned is not None,
                 rating=to_dict(rating),
                 end_ts=end_ts,
                 is_owner=is_owner,
+                is_winner=is_winner,
                 participants=get_participants(conn, gid),
                 reviews=get_reviews(conn, gid),
                 winners=[to_dict(w) for w in winners])
