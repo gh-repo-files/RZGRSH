@@ -257,6 +257,29 @@ def delete_image(name):
         pass
 
 
+def stars_str(v):
+    s = max(0, min(to_int(v, 0), 5))
+    return "★" * s + "☆" * (5 - s) if s else "—"
+
+
+def get_participants(conn, gid):
+    out = []
+    for p in conn.execute("SELECT * FROM participants WHERE giveaway_id=? "
+                          "ORDER BY id", (gid,)).fetchall():
+        out.append(to_dict(p))
+    return out
+
+
+def get_reviews(conn, gid):
+    out = []
+    for rv in conn.execute("SELECT * FROM ratings WHERE giveaway_id=? "
+                           "ORDER BY created_at DESC", (gid,)).fetchall():
+        d = to_dict(rv)
+        d["stars_str"] = stars_str(d.get("stars"))
+        out.append(d)
+    return out
+
+
 def giveaway_stats(conn, gid):
     p = conn.execute("SELECT COUNT(*) AS c FROM participants WHERE giveaway_id=?",
                      (gid,)).fetchone()
@@ -333,7 +356,7 @@ CSS = """
 html{-webkit-text-size-adjust:100%}
 body{background:var(--bg);color:var(--text);min-height:100vh;display:flex;
 flex-direction:column;font-family:'Segoe UI',system-ui,-apple-system,Roboto,sans-serif;
-line-height:1.5}
+line-height:1.5;overflow-x:hidden}
 a{color:var(--red);text-decoration:none;transition:color .15s}
 a:hover{color:#ff5c5c}
 .topbar{position:sticky;top:0;z-index:20;display:flex;align-items:baseline;gap:14px;
@@ -422,12 +445,12 @@ border-radius:8px;margin-bottom:8px;font-weight:600}
 .winners li::before{counter-increment:w;content:counter(w) '. ';color:var(--red);font-family:var(--mono)}
 .review{border:1px solid var(--border);border-left:3px solid var(--red);border-radius:8px;
 padding:10px 12px;margin-bottom:10px;background:var(--card2)}
-.review .stars-view{color:var(--red);font-size:16px;letter-spacing:2px}
+.review .stars-view{color:var(--red);font-size:16px;letter-spacing:2px;white-space:nowrap}
 .review .who{font-size:12px;color:var(--muted);font-family:var(--mono)}
 .notice{border:1px solid var(--red);border-radius:10px;padding:12px 14px;margin:14px 0;font-size:14px}
 .notice-gray{border-color:var(--border)}
 .big-star-label{font-weight:600;margin:4px 0 10px}
-.stars{display:inline-flex;flex-direction:row-reverse;gap:4px}
+.stars{display:inline-flex;flex-direction:row-reverse;gap:4px;position:relative}
 .stars input{position:absolute;opacity:0;pointer-events:none}
 .stars label{font-size:34px;line-height:1;color:#3c3c44;cursor:pointer;margin:0;transition:color .1s}
 .stars label:hover,.stars label:hover ~ label{color:#6b6b75}
@@ -447,14 +470,24 @@ text-transform:uppercase;border-bottom:1px solid var(--border)}
 .ptable .mono{font-family:var(--mono);color:var(--muted)}
 .ptable .review-cell{max-width:260px;word-break:break-word}
 .ptable .row-winner{background:rgba(255,43,43,.07)}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
 @media(max-width:640px){
- .topbar{padding:12px}
+ .topbar{padding:12px;gap:10px}
  .brand{font-size:20px}
+ .tagline{font-size:11px}
  h1{font-size:19px}
+ h2{font-size:15px}
+ .wrap{padding:14px 10px 32px}
  .grid{grid-template-columns:1fr}
  .btn{width:100%;margin-top:6px}
  .btn-inline{width:auto}
  .stars label{font-size:42px}
+ .card-img{height:130px}
+ .stat-grid{grid-template-columns:1fr 1fr}
+ .link-box{flex-direction:column;align-items:stretch}
+ .link-box input{min-width:0;width:100%}
+ .ptable{min-width:620px}
+ .bar-num{width:34px}
 }
 """
 
@@ -565,6 +598,40 @@ CARD_BLOCK = """
 </article>
 """
 
+PARTICIPANTS_BLOCK = """
+<h2>Участники</h2>
+{% if participants %}
+<ul class="list">
+{% for p in participants %}
+  <li>
+    <span><b>{{ p.get('name') or 'Аноним' }}</b></span>
+    <span class="mut">{{ p.get('joined_at')|dt }}</span>
+  </li>
+{% endfor %}
+</ul>
+{% else %}
+<p class="mut">Пока никто не присоединился.</p>
+{% endif %}
+"""
+
+REVIEWS_BLOCK = """
+<h2>Отзывы</h2>
+{% if reviews %}
+  {% for rv in reviews %}
+  <div class="review">
+    <div class="spread">
+      <b>{{ rv.get('name') or 'Аноним' }}</b>
+      <span class="stars-view">{{ rv.get('stars_str') }}</span>
+    </div>
+    {% if rv.get('review') %}<p style="margin-top:6px">{{ rv['review'] }}</p>{% endif %}
+    <div class="who">{{ rv.get('created_at')|dt }}</div>
+  </div>
+  {% endfor %}
+{% else %}
+<p class="mut">Оценок пока нет.</p>
+{% endif %}
+"""
+
 T_GIVEAWAY = """
 <a class="mut" href="{{ url_for('index') }}">← на главную</a>
 """ + CARD_BLOCK + """
@@ -623,6 +690,7 @@ T_GIVEAWAY = """
 <p class="mut">Оценить розыгрыш могут только участники — после вступления.</p>
 {% endif %}
 
+""" + PARTICIPANTS_BLOCK + REVIEWS_BLOCK + """
 {% if not r.get('finished') and end_ts %}
 <script>
 (function(){
@@ -666,22 +734,7 @@ T_VIEW = """
 <p class="mut" style="margin-top:14px">Розыгрыш ещё идёт — победители появятся после завершения.</p>
 {% endif %}
 
-<h2>Отзывы</h2>
-{% if reviews %}
-  {% for rv in reviews %}
-  <div class="review">
-    <div class="spread">
-      <b>{{ rv.get('name') or 'Аноним' }}</b>
-      <span class="stars-view">{{ rv.get('stars_str') }}</span>
-    </div>
-    {% if rv.get('review') %}<p style="margin-top:6px">{{ rv['review'] }}</p>{% endif %}
-    <div class="who">{{ rv.get('created_at')|dt }}</div>
-  </div>
-  {% endfor %}
-{% else %}
-<p class="mut">Оценок пока нет.</p>
-{% endif %}
-"""
+""" + PARTICIPANTS_BLOCK + REVIEWS_BLOCK
 
 T_MANAGE = """
 <a class="mut" href="{{ url_for('index') }}">← панель организатора</a>
@@ -730,7 +783,7 @@ T_MANAGE = """
 
 <h2>Список участников</h2>
 {% if participants %}
-<div style="overflow-x:auto">
+<div class="table-scroll">
 <table class="ptable">
 <thead>
 <tr><th>№</th><th>Имя</th><th>Вошёл</th><th>Оценка</th><th>Отзыв</th><th></th></tr>
@@ -928,6 +981,8 @@ def giveaway_page(token):
                 rating=to_dict(rating),
                 end_ts=end_ts,
                 is_owner=is_owner,
+                participants=get_participants(conn, gid),
+                reviews=get_reviews(conn, gid),
                 winners=[to_dict(w) for w in winners])
 
 
@@ -1009,18 +1064,12 @@ def view(gid):
     winners = conn.execute(
         "SELECT p.name FROM winners w JOIN participants p ON p.id=w.participant_id "
         "WHERE w.giveaway_id=? ORDER BY w.place", (gid,)).fetchall()
-    reviews = []
-    for rv in conn.execute("SELECT * FROM ratings WHERE giveaway_id=? "
-                           "ORDER BY created_at DESC", (gid,)).fetchall():
-        d = to_dict(rv)
-        s = max(0, min(to_int(d.get("stars"), 0), 5))
-        d["stars_str"] = "★" * s + "☆" * (5 - s)
-        reviews.append(d)
     return page(T_VIEW, safe(row, "title"),
                 r=to_dict(row),
                 stats=giveaway_stats(conn, gid),
                 winners=[to_dict(w) for w in winners],
-                reviews=reviews)
+                participants=get_participants(conn, gid),
+                reviews=get_reviews(conn, gid))
 
 
 def load_by_admin(conn, admin_token):
@@ -1056,7 +1105,7 @@ def manage(admin_token):
                           "WHERE giveaway_id=? AND participant_id=?",
                           (gid, safe(p, "id"))).fetchone()
         s = to_int(safe(rt, "stars"), 0) if rt else 0
-        d["stars_str"] = "★" * s + "☆" * (5 - s) if s else "—"
+        d["stars_str"] = stars_str(s)
         d["review"] = (safe(rt, "review") or "") if rt else ""
         d["num"] = i
         d["won"] = safe(p, "id") in winner_pids
