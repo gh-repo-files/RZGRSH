@@ -4,15 +4,22 @@ RZGRSH — сайт-рандомайзер розыгрышей.
 Локальный запуск: python app.py  →  http://127.0.0.1:5000
 Хостинг (Netrun и др.): запускается через gunicorn, порт из переменной PORT,
 данные хранятся в /data.
+
+Аккаунты организаторов: обязательный вход по имени (уникальному) и паролю
+(по желанию). Одна страница входа: по умолчанию «Вход», снизу ссылка
+«Создать аккаунт». Кнопка «Выйти» в шапке полностью завершает сессию.
 """
 
 import csv
+import hashlib
+import hmac
 import io
 import os
 import re
 import secrets
 import sqlite3
 import random
+import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -21,9 +28,6 @@ from flask import (Flask, g, request, redirect, url_for, flash, Response,
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# На Netrun данные кладём в /data — эта папка переживает обновление кода
-# и засыпание сайта. Локально /data обычно недоступна для записи,
-# тогда используем папку рядом с кодом, как раньше.
 DATA_DIR = "/data"
 if not (os.path.isdir(DATA_DIR) and os.access(DATA_DIR, os.W_OK)):
     DATA_DIR = BASE_DIR
@@ -36,8 +40,6 @@ app = Flask(__name__)
 
 
 def load_or_create_secret():
-    """Секретный ключ: из переменной окружения, иначе один раз генерируем
-    и сохраняем в /data, чтобы он не менялся при каждом перезапуске."""
     if os.environ.get("RZGRSH_SECRET"):
         return os.environ["RZGRSH_SECRET"]
     key_path = os.path.join(DATA_DIR, "secret_key")
@@ -57,18 +59,145 @@ def load_or_create_secret():
 
 app.secret_key = load_or_create_secret()
 app.jinja_env.autoescape = True
-app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # до 8 МБ на запрос
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 
 # ----------------------------------------------------------------------------
-# База данных: схема + индексы + миграция старых баз
+# Чёрный список слов: мат, оскорбления, национальные оскорбления,
+# наркотики, реклама азартных игр. Расширить можно просто дописав слова.
+# ----------------------------------------------------------------------------
+
+STOP_CYR_SUBSTR = [
+    "хуй", "хуя", "хуе", "хуи", "хуё",
+    "пизд", "пезд",
+    "бля",
+    "ебать", "ёбать", "ебаш", "ёбаш", "ебан", "ёбан", "ебач", "ёбач",
+    "заеб", "выеб", "уеба", "уеби", "поеба", "поеби",
+    "пидор", "пидар", "гандон", "гондон",
+    "мудак", "мудил", "мудё",
+    "сука", "дроч", "залуп", "шлюх", "мраз", "гнида",
+    "тварь", "сволочь", "идиот", "идиотк", "дебил", "кретин",
+    "ублюдок", "урод", "уродин",
+    "чурка", "ниггер", "москал", "кацап",
+    "кокаин", "гашиш", "амфетамин", "мефедрон", "метадон",
+    "эфедрин", "марихуан", "спайс", "экстези",
+    "казино", "букмекер",
+]
+
+STOP_LAT_SUBSTR = [
+    "fuck", "bitch", "shit", "asshole", "bastard", "cunt", "whore", "slut",
+    "nigger", "nigg", "faggot", "retard", "dumbass",
+    "hui", "pizd", "blyad", "blyat", "ebat", "eban", "pidor", "mudak",
+    "churka", "moskal", "katsap",
+    "heroin", "cocaine", "mephedrone", "methamphetamine", "amphetamine",
+    "hashish", "casino", "bookmaker",
+]
+
+STOP_WORDS_SUBSTR = tuple(STOP_CYR_SUBSTR + STOP_LAT_SUBSTR)
+
+STOP_WORDS_TOKEN = frozenset([
+    "хач", "жид", "лох", "чмо", "нигер", "хохол", "крек", "конопля",
+    "сучка", "дурак", "тупица", "героин", "meth",
+])
+
+_MASK_MAP = {
+    "@": ("а", "у", "д", "о"), "*": ("у", "а"), "#": ("ч", "н"),
+    "$": ("с",), "%": ("х", "к"), "&": ("с", "и"),
+    "0": ("о",), "6": ("б", "и"), "3": ("з", "е"), "1": ("и", "л"),
+    "4": ("ч", "а"),
+}
+
+_LAT2CYR = {
+    "a": "а", "b": "б", "c": "с", "d": "д", "e": "е", "g": "г", "h": "х",
+    "i": "и", "j": "й", "k": "к", "l": "л", "m": "м", "n": "н", "o": "о",
+    "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у", "v": "в",
+    "x": "х", "y": "у", "z": "з",
+}
+
+_CYR2LAT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh",
+    "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m", "н": "n",
+    "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f",
+    "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "", "ы": "y",
+    "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+
+def _to_lat(s):
+    return "".join(_CYR2LAT.get(ch, ch) for ch in s)
+
+
+def _squash(s, to_lat=False):
+    out = []
+    for ch in s:
+        c = ch
+        if to_lat:
+            c = _CYR2LAT.get(c, c)
+        elif c in _LAT2CYR:
+            c = _LAT2CYR[c]
+        if c.isalpha():
+            out.append(c)
+    return "".join(out)
+
+
+def _norm_variants(text):
+    """Варианты текста для проверки: пробелы и знаки препинания убраны,
+    подделанные буквы (@, *, 6...) заменены на возможные настоящие."""
+    t = unicodedata.normalize("NFKC", str(text)).lower().replace("ё", "е")
+    idxs = [i for i, ch in enumerate(t) if ch in _MASK_MAP]
+    combos = 1
+    for i in idxs:
+        combos *= len(_MASK_MAP[t[i]])
+        if combos > 64:
+            break
+    if combos > 64:
+        chars = list(t)
+        for i in idxs:
+            chars[i] = _MASK_MAP[t[i]][0]
+        variants = ["".join(chars)]
+    else:
+        variants = [t]
+        for i in idxs:
+            opts = _MASK_MAP[t[i]]
+            variants = [v[:i] + o + v[i + 1:] for v in variants for o in opts]
+    res = []
+    for v in variants:
+        res.append(_squash(v, to_lat=False))
+        res.append(_squash(v, to_lat=True))
+    return res
+
+
+def forbid_text(text):
+    if not text:
+        return False
+    for v in _norm_variants(text):
+        for w in STOP_WORDS_SUBSTR:
+            if w in v:
+                return True
+    for tok in set(re.findall(r"[а-яёa-z]+", str(text).lower())):
+        if tok in STOP_WORDS_TOKEN or _to_lat(tok) in STOP_WORDS_TOKEN:
+            return True
+    return False
+
+# --- Конец чёрного списка ---------------------------------------------------
+
+# ----------------------------------------------------------------------------
+# База данных
 # ----------------------------------------------------------------------------
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT,
+    name_lower   TEXT UNIQUE,
+    pass_hash    TEXT,
+    created_at   TEXT
+);
 CREATE TABLE IF NOT EXISTS giveaways (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     token        TEXT UNIQUE,
     admin_token  TEXT UNIQUE,
     owner_device TEXT,
+    owner_user_id INTEGER,
     title        TEXT,
     description  TEXT,
     prize        TEXT,
@@ -108,6 +237,7 @@ CREATE TABLE IF NOT EXISTS banned (
     giveaway_id INTEGER,
     device_id   TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_namelower ON users(name_lower);
 CREATE INDEX IF NOT EXISTS idx_participants_gid ON participants(giveaway_id);
 CREATE INDEX IF NOT EXISTS idx_participants_dev ON participants(giveaway_id, device_id);
 CREATE INDEX IF NOT EXISTS idx_ratings_gid      ON ratings(giveaway_id);
@@ -118,7 +248,7 @@ CREATE INDEX IF NOT EXISTS idx_banned_gid       ON banned(giveaway_id, device_id
 EXPECTED_COLUMNS = {
     "giveaways": {
         "id": "INTEGER", "token": "TEXT", "admin_token": "TEXT",
-        "owner_device": "TEXT",
+        "owner_device": "TEXT", "owner_user_id": "INTEGER",
         "title": "TEXT", "description": "TEXT", "prize": "TEXT",
         "prize_count": "INTEGER DEFAULT 1", "end_time": "TEXT",
         "button_text": "TEXT", "image": "TEXT", "created_at": "TEXT",
@@ -144,7 +274,7 @@ EXPECTED_COLUMNS = {
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")  # база не блокируется на чтение
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
         for table, cols in EXPECTED_COLUMNS.items():
             existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -163,7 +293,7 @@ def get_db():
     if "db" not in g:
         db = sqlite3.connect(DB_PATH)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=5000")  # ждать освобождение базы до 5 сек
+        db.execute("PRAGMA busy_timeout=5000")
         g.db = db
     return g.db
 
@@ -176,7 +306,54 @@ def close_db(exc):
 
 
 # ----------------------------------------------------------------------------
-# Безопасные утилиты — защита от IndexError / None
+# Пароли и сессии
+# ----------------------------------------------------------------------------
+
+def hash_password(pw):
+    salt = secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt.encode("utf-8"),
+                            200_000).hex()
+    return f"{salt}${h}"
+
+
+def check_password(pw, stored):
+    try:
+        salt, h = str(stored).split("$", 1)
+    except (ValueError, AttributeError):
+        return False
+    try:
+        calc = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"),
+                                   salt.encode("utf-8"), 200_000).hex()
+        return hmac.compare_digest(calc, h)
+    except Exception:
+        return False
+
+
+def _hmac_of(data):
+    key = app.secret_key if isinstance(app.secret_key, bytes) \
+        else app.secret_key.encode("utf-8")
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
+
+
+def sign_session(uid):
+    msg = str(uid).encode("utf-8")
+    return f"{uid}.{_hmac_of(msg)}"
+
+
+def parse_session(raw):
+    if not raw or "." not in raw:
+        return None
+    uid_s, sig = raw.split(".", 1)
+    if not hmac.compare_digest(_hmac_of(uid_s.encode("utf-8")), sig):
+        return None
+    try:
+        return int(uid_s)
+    except ValueError:
+        return None
+
+
+# ----------------------------------------------------------------------------
+# Утилиты
 # ----------------------------------------------------------------------------
 
 def safe(row, key, default=None):
@@ -230,6 +407,10 @@ def fmt_dt(s):
 app.jinja_env.filters["dt"] = fmt_dt
 
 NAME_RE = re.compile(r"^[А-Яа-яЁёA-Za-z\- ]{2,80}$")
+LOGIN_RE = re.compile(r"^[А-Яа-яЁёA-Za-z0-9_\- ]{2,40}$")
+
+FORBIDDEN_MSG = ("Обнаружено запрещённое слово — перепишите текст без мата, "
+                 "оскорблений и упоминаний незаконного")
 
 
 def save_image(fileobj):
@@ -293,7 +474,6 @@ def giveaway_stats(conn, gid):
 
 
 def finish_giveaway(conn, gid):
-    """Выбирает победителей случайно и помечает розыгрыш завершённым."""
     row = conn.execute("SELECT * FROM giveaways WHERE id=?", (gid,)).fetchone()
     if row is None or safe(row, "finished"):
         return
@@ -316,8 +496,31 @@ def assign_device():
 
 
 @app.before_request
+def load_session_user():
+    g.user = None
+    if request.path.startswith("/static") or request.path.startswith("/img"):
+        return
+    uid = parse_session(request.cookies.get("rzgrsh_sess"))
+    if uid is None:
+        return
+    conn = get_db()
+    row = conn.execute("SELECT id, name FROM users WHERE id=?", (uid,)).fetchone()
+    if row is None:
+        return
+    g.user = dict(row)
+    # розыгрыши, созданные до появления аккаунтов, привязываем к аккаунту,
+    # если они были созданы с этого устройства
+    try:
+        conn.execute("UPDATE giveaways SET owner_user_id=? "
+                     "WHERE owner_device=? AND owner_user_id IS NULL",
+                     (g.user["id"], g.device))
+        conn.commit()
+    except Exception:
+        pass
+
+
+@app.before_request
 def auto_finish_by_time():
-    # на статику не тратим время — это одна из причин «тормозов»
     if request.path.startswith("/static") or request.path.startswith("/img"):
         return
     try:
@@ -359,13 +562,15 @@ flex-direction:column;font-family:'Segoe UI',system-ui,-apple-system,Roboto,sans
 line-height:1.5;overflow-x:hidden}
 a{color:var(--red);text-decoration:none;transition:color .15s}
 a:hover{color:#ff5c5c}
-.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:baseline;gap:14px;
-padding:14px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;
+padding:12px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap;
 background:rgba(5,5,6,.92);backdrop-filter:blur(8px)}
 .brand{font-family:var(--mono);font-weight:700;font-size:24px;letter-spacing:3px;color:var(--text)}
 .brand .cursor{color:var(--red);animation:blink 1.1s steps(2,start) infinite}
 @keyframes blink{50%{opacity:0}}
 .tagline{color:var(--muted);font-size:13px}
+.spacer{flex:1}
+.user-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .wrap{flex:1;width:100%;max-width:1080px;margin:0 auto;padding:18px 14px 40px}
 .foot{border-top:1px solid var(--border);padding:14px;color:var(--muted);
 font-size:12px;text-align:center;font-family:var(--mono)}
@@ -420,11 +625,13 @@ font-weight:600;cursor:pointer;font-family:inherit;text-align:center;transition:
 .btn-ghost:hover{border-color:var(--red);color:var(--red)}
 .btn-danger{background:transparent;border:1px solid var(--red-dim);color:var(--red)}
 .btn-danger:hover{background:var(--red-dim)}
-.btn-sm{padding:5px 10px;font-size:12px;border-radius:6px}
+.btn-sm{padding:6px 12px;font-size:12px;border-radius:6px}
 .btn-block{display:block;width:100%}
+.btn-inline{width:auto}
 label{display:block;font-size:12px;color:var(--muted);margin:12px 0 5px;
 text-transform:uppercase;letter-spacing:.6px;font-family:var(--mono)}
-input[type=text],input[type=number],input[type=datetime-local],textarea{
+label .plain{text-transform:none;letter-spacing:0;font-size:12px}
+input[type=text],input[type=number],input[type=password],input[type=datetime-local],textarea{
 width:100%;background:#08080a;border:1px solid var(--border);border-radius:8px;
 color:var(--text);padding:11px 12px;font-size:15px;font-family:inherit;transition:border-color .15s}
 input:focus,textarea:focus{outline:none;border-color:var(--red)}
@@ -437,6 +644,7 @@ input[type=file]{color:var(--muted);font-size:13px}
 .spread{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center}
 .form-card{background:var(--card);border:1px solid var(--border);border-radius:12px;
 padding:18px;margin-top:16px}
+.auth-card{max-width:420px;margin:24px auto 0}
 .create-box{background:var(--card);border:1px solid var(--border);border-radius:12px;
 margin-bottom:24px;overflow:hidden}
 .create-box summary{cursor:pointer;padding:14px 16px;font-weight:600;color:var(--red);
@@ -493,7 +701,8 @@ text-transform:uppercase;border-bottom:1px solid var(--border)}
  .wrap{padding:14px 10px 32px}
  .grid{grid-template-columns:1fr}
  .btn{width:100%;margin-top:6px}
- .btn-inline{width:auto}
+ .btn-inline{width:auto;margin-top:0}
+ .topbar .btn{margin-top:0}
  .stars label{font-size:42px}
  .card-img{height:130px}
  .stat-grid{grid-template-columns:1fr 1fr}
@@ -522,6 +731,18 @@ T_BASE = """<!doctype html>
 <header class="topbar">
   <a class="brand" href="{{ url_for('index') }}">RZGRSH<span class="cursor">_</span></a>
   <span class="tagline">рандомайзер розыгрышей</span>
+  <span class="spacer"></span>
+  <span class="user-line">
+    {% if g.user %}
+      <span class="tagline">вы вошли как <b>{{ g.user['name'] }}</b></span>
+      <form method="post" action="{{ url_for('logout') }}" style="display:inline;margin:0">
+        <button class="btn btn-danger btn-sm btn-inline" type="submit"
+                title="Завершить сессию на этом устройстве">Выйти</button>
+      </form>
+    {% else %}
+      <a class="btn btn-ghost btn-sm btn-inline" href="{{ url_for('login_page') }}">Войти</a>
+    {% endif %}
+  </span>
 </header>
 {% with msgs = get_flashed_messages(with_categories=true) %}
   {% for cat, m in msgs %}<div class="flash flash-{{ cat }}">{{ m }}</div>{% endfor %}
@@ -537,7 +758,6 @@ T_BASE = """<!doctype html>
 </div>
 
 <script>
-// полноэкранный просмотр картинок: кнопка ⛶ в углу карточки + клик по самой картинке
 (function(){
   var lb = document.getElementById('lb');
   var lbImg = document.getElementById('lb-img');
@@ -574,7 +794,6 @@ T_BASE = """<!doctype html>
   });
 })();
 
-// защита от двойной отправки: после клика кнопка блокируется
 document.addEventListener('submit', function(e){
   var b = e.target.querySelector('button[type=submit]');
   if(b){ setTimeout(function(){ b.disabled = true; b.textContent = 'Обрабатываем…'; }, 0); }
@@ -582,6 +801,34 @@ document.addEventListener('submit', function(e){
 </script>
 </body>
 </html>"""
+
+T_AUTH = """
+<h1>{{ 'Создать аккаунт' if mode == 'create' else 'Вход' }}</h1>
+<div class="form-card auth-card">
+<form method="post" action="{{ url_for('login_submit') }}">
+  <input type="hidden" name="mode" value="{{ mode }}">
+  <input type="hidden" name="next" value="{{ next_url }}">
+  <label>Имя (логин)</label>
+  <input type="text" name="username" maxlength="40" minlength="2" required
+         autocomplete="username" placeholder="Например: Иван">
+  <label>Пароль <span class="plain">— {% if mode == 'create' %}необязательно{% else %}если не задан, оставьте пустым{% endif %}</span></label>
+  <input type="password" name="password" autocomplete="current-password">
+  {% if mode == 'create' %}
+  <p class="hint">Если не задать пароль, войти в этот аккаунт сможет любой, кто знает имя. Рекомендуем придумать пароль.</p>
+  {% endif %}
+  <button class="btn btn-primary btn-block" type="submit">
+    {{ 'Создать аккаунт' if mode == 'create' else 'Войти' }}
+  </button>
+</form>
+<p class="mut" style="margin-top:14px;text-align:center">
+  {% if mode == 'create' %}
+    Уже есть аккаунт? <a href="{{ url_for('login_page') }}">Войти</a>
+  {% else %}
+    Нет аккаунта? <a href="{{ url_for('login_page', mode='create') }}">Создать аккаунт</a>
+  {% endif %}
+</p>
+</div>
+"""
 
 T_INDEX = """
 <h1>Панель организатора</h1>
@@ -706,13 +953,14 @@ T_GIVEAWAY = """
 {% else %}
 <div class="form-card">
   <h2>Участие</h2>
-  <div class="notice" style="font-weight:600">Укажите своё настоящее имя, иначе результат засчитан не будет.</div>
+  <div class="notice" style="font-weight:600">Укажите своё настоящее имя, иначе результат засчитан не будет. Повторяющиеся имена в одном розыгрыше не допускаются.</div>
   <form method="post" action="{{ url_for('join', token=r.get('token')) }}">
     <label>Ваше имя</label>
     <input type="text" name="name" maxlength="80" minlength="2" required
            pattern="[А-Яа-яЁёA-Za-z\\- ]+"
            title="Имя может содержать только буквы, пробел и дефис"
-           autocomplete="name" placeholder="Например: Иван">
+           autocomplete="name" placeholder="Например: Иван"
+           value="{{ (g.user['name'] if g.user) or '' }}">
     <button class="btn btn-primary btn-block" type="submit">{{ r.get('button_text') or 'Участвовать' }}</button>
   </form>
 </div>
@@ -862,7 +1110,7 @@ T_MANAGE = """
     <td>
       <form method="post" action="{{ url_for('remove', admin_token=r.get('admin_token'), pid=p['id']) }}"
             onsubmit="return confirm('Удалить участника? Он не сможет перезайти в этот розыгрыш.')">
-        <button class="btn btn-danger btn-sm" type="submit">Удалить</button>
+        <button class="btn btn-danger btn-sm btn-inline" type="submit">Удалить</button>
       </form>
     </td>
   </tr>
@@ -955,12 +1203,116 @@ def page(body_template, page_title="", **ctx):
 # Маршруты
 # ----------------------------------------------------------------------------
 
+def require_login_redirect():
+    if not g.user:
+        return redirect(url_for("login_page"))
+    return None
+
+
+@app.route("/login")
+def login_page():
+    if g.user:
+        return redirect(url_for("index"))
+    mode = request.args.get("mode", "login")
+    if mode not in ("login", "create"):
+        mode = "login"
+    next_url = request.args.get("next", "")
+    if not next_url.startswith("/") or next_url.startswith("//"):
+        next_url = ""
+    return page(T_AUTH, "Вход" if mode == "login" else "Создать аккаунт",
+                mode=mode, next_url=next_url)
+
+
+@app.route("/login", methods=["POST"])
+def login_submit():
+    mode = request.form.get("mode", "login")
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    next_url = request.form.get("next", "")
+    if not next_url.startswith("/") or next_url.startswith("//"):
+        next_url = ""
+    back = url_for("login_page", mode=mode if mode == "create" else None)
+
+    if not LOGIN_RE.match(username):
+        flash("Имя может содержать только буквы, цифры, пробел, дефис и подчёркивание (2–40 символов)", "err")
+        return redirect(back)
+    if forbid_text(username):
+        flash("Это имя не подходит: содержит запрещённое слово. Выберите другое", "err")
+        return redirect(back)
+
+    conn = get_db()
+    if mode == "create":
+        if conn.execute("SELECT 1 FROM users WHERE name_lower=?",
+                        (username.lower(),)).fetchone():
+            flash("Это имя уже занято — придумайте другое или войдите в него", "err")
+            return redirect(back)
+        if password:
+            if len(password) < 4:
+                flash("Пароль должен быть не короче 4 символов — или оставьте поле пустым", "err")
+                return redirect(back)
+            ph = hash_password(password)
+        else:
+            ph = ""
+        cur = conn.execute(
+            "INSERT INTO users (name, name_lower, pass_hash, created_at) VALUES (?,?,?,?)",
+            (username, username.lower(), ph,
+             datetime.now().isoformat(timespec="seconds")))
+        conn.commit()
+        uid = cur.lastrowid
+        try:
+            conn.execute("UPDATE giveaways SET owner_user_id=? "
+                         "WHERE owner_device=? AND owner_user_id IS NULL",
+                         (uid, g.device))
+            conn.commit()
+        except Exception:
+            pass
+        resp = redirect(next_url or url_for("index"))
+        resp.set_cookie("rzgrsh_sess", sign_session(uid),
+                        max_age=60 * 60 * 24 * 30, samesite="Lax")
+        flash("Аккаунт создан. Добро пожаловать!", "ok")
+        return resp
+
+    row = conn.execute("SELECT * FROM users WHERE name_lower=?",
+                       (username.lower(),)).fetchone()
+    if row is None:
+        flash("Ошибка входа: неверное имя или пароль", "err")
+        return redirect(back)
+    ph = safe(row, "pass_hash") or ""
+    if ph and not check_password(password, ph):
+        flash("Ошибка входа: неверное имя или пароль", "err")
+        return redirect(back)
+    uid = safe(row, "id")
+    try:
+        conn.execute("UPDATE giveaways SET owner_user_id=? "
+                     "WHERE owner_device=? AND owner_user_id IS NULL",
+                     (uid, g.device))
+        conn.commit()
+    except Exception:
+        pass
+    resp = redirect(next_url or url_for("index"))
+    resp.set_cookie("rzgrsh_sess", sign_session(uid),
+                    max_age=60 * 60 * 24 * 30, samesite="Lax")
+    return resp
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    resp = redirect(url_for("login_page"))
+    resp.delete_cookie("rzgrsh_sess")
+    flash("Вы вышли из аккаунта", "ok")
+    return resp
+
+
 @app.route("/")
 def index():
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
-    # показываем только розыгрыши, созданные с этого устройства (устройство = аккаунт)
-    rows = conn.execute("SELECT * FROM giveaways WHERE owner_device=? ORDER BY id DESC",
-                        (g.device,)).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM giveaways WHERE owner_user_id=? "
+        "OR (owner_user_id IS NULL AND owner_device=?) ORDER BY id DESC",
+        (g.user["id"], g.device)).fetchall()
     items = []
     for row in rows:
         d = to_dict(row)
@@ -972,10 +1324,18 @@ def index():
 
 @app.route("/create", methods=["POST"])
 def create():
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     title = request.form.get("title", "").strip()
     if not title:
         flash("Укажите название розыгрыша", "err")
+        return redirect(url_for("index", new=1))
+    if forbid_text(title) or forbid_text(request.form.get("description", "")) \
+            or forbid_text(request.form.get("prize", "")) \
+            or forbid_text(request.form.get("button_text", "")):
+        flash(FORBIDDEN_MSG, "err")
         return redirect(url_for("index", new=1))
     end_dt = parse_dt(request.form.get("end_time", ""))
     if end_dt is None or end_dt <= datetime.now():
@@ -985,10 +1345,10 @@ def create():
     token = secrets.token_urlsafe(12)
     admin_token = secrets.token_urlsafe(18)
     conn.execute(
-        "INSERT INTO giveaways (token, admin_token, owner_device, title, description, "
-        "prize, prize_count, end_time, button_text, image, created_at, finished) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
-        (token, admin_token, g.device, title,
+        "INSERT INTO giveaways (token, admin_token, owner_device, owner_user_id, "
+        "title, description, prize, prize_count, end_time, button_text, image, "
+        "created_at, finished) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
+        (token, admin_token, g.device, g.user["id"], title,
          request.form.get("description", "").strip(),
          request.form.get("prize", "").strip(),
          prize_count,
@@ -1013,7 +1373,7 @@ def img(name):
     return send_from_directory(UPLOAD_DIR, name, conditional=True)
 
 
-@app.route("/g/<token>", methods=["GET"])
+@app.route("/g/<token>")
 def giveaway_page(token):
     conn = get_db()
     row = load_giveaway(conn, token)
@@ -1031,7 +1391,6 @@ def giveaway_page(token):
     winners = conn.execute(
         "SELECT p.name FROM winners w JOIN participants p ON p.id=w.participant_id "
         "WHERE w.giveaway_id=? ORDER BY w.place", (gid,)).fetchall()
-    # победил ли участник с этого устройства
     my_pid = safe(joined_row, "id") if joined else None
     is_winner = False
     if my_pid is not None:
@@ -1045,7 +1404,8 @@ def giveaway_page(token):
         d = parse_dt(safe(row, "end_time"))
         if d is not None:
             end_ts = int(d.timestamp() * 1000)
-    is_owner = bool(safe(row, "owner_device")) and safe(row, "owner_device") == g.device
+    is_owner = (safe(row, "owner_device") == g.device) or \
+               (g.user is not None and safe(row, "owner_user_id") == g.user["id"])
     return page(T_GIVEAWAY, safe(row, "title"),
                 r=to_dict(row),
                 stats=giveaway_stats(conn, gid),
@@ -1070,8 +1430,9 @@ def join(token):
     if safe(row, "finished"):
         flash("Розыгрыш уже завершён — участие закрыто", "err")
         return redirect(url_for("giveaway_page", token=token))
-    # организатор не может участвовать в своём розыгрыше
-    if safe(row, "owner_device") and safe(row, "owner_device") == g.device:
+    is_owner_dev = safe(row, "owner_device") == g.device
+    is_owner_acc = g.user is not None and safe(row, "owner_user_id") == g.user["id"]
+    if is_owner_dev or is_owner_acc:
         flash("Вы — организатор этого розыгрыша, участвовать в нём нельзя", "err")
         return redirect(url_for("giveaway_page", token=token))
     if conn.execute("SELECT 1 FROM banned WHERE giveaway_id=? AND device_id=?",
@@ -1084,7 +1445,14 @@ def join(token):
         return redirect(url_for("giveaway_page", token=token))
     name = request.form.get("name", "").strip()[:80]
     if not NAME_RE.match(name):
-        flash("Укажите своё настоящее имя, иначе результат засчитан не будет", "err")
+        flash("Укажите своё настоящее имя (только буквы, пробел и дефис)", "err")
+        return redirect(url_for("giveaway_page", token=token))
+    if forbid_text(name):
+        flash(FORBIDDEN_MSG, "err")
+        return redirect(url_for("giveaway_page", token=token))
+    if conn.execute("SELECT 1 FROM participants WHERE giveaway_id=? AND lower(name)=lower(?)",
+                    (gid, name)).fetchone():
+        flash("Имя уже занято в этом розыгрыше — добавьте фамилию или инициал", "err")
         return redirect(url_for("giveaway_page", token=token))
     conn.execute("INSERT INTO participants (giveaway_id, name, device_id, joined_at) "
                  "VALUES (?,?,?,?)",
@@ -1112,6 +1480,9 @@ def rate(token):
         flash("Поставьте оценку от 1 до 5 звёзд", "err")
         return redirect(url_for("giveaway_page", token=token))
     review = request.form.get("review", "").strip()[:1000]
+    if forbid_text(review):
+        flash(FORBIDDEN_MSG, "err")
+        return redirect(url_for("giveaway_page", token=token))
     now = datetime.now().isoformat(timespec="seconds")
     existing = conn.execute("SELECT id FROM ratings WHERE giveaway_id=? AND device_id=?",
                             (gid, g.device)).fetchone()
@@ -1155,6 +1526,9 @@ def load_by_admin(conn, admin_token):
 
 @app.route("/manage/<admin_token>")
 def manage(admin_token):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1166,12 +1540,10 @@ def manage(admin_token):
         "SELECT p.name FROM winners w JOIN participants p ON p.id=w.participant_id "
         "WHERE w.giveaway_id=? ORDER BY w.place", (gid,)).fetchall()
 
-    # кто победил
     winner_pids = {to_int(safe(w, "participant_id"))
                    for w in conn.execute("SELECT participant_id FROM winners "
                                          "WHERE giveaway_id=?", (gid,)).fetchall()}
 
-    # подробности по каждому участнику: оценка и отзыв
     parts = []
     for i, p in enumerate(participants, start=1):
         d = to_dict(p)
@@ -1185,7 +1557,6 @@ def manage(admin_token):
         d["won"] = safe(p, "id") in winner_pids
         parts.append(d)
 
-    # распределение оценок
     stars_dist = {i: 0 for i in range(1, 6)}
     for row_s in conn.execute("SELECT stars, COUNT(*) AS c FROM ratings "
                               "WHERE giveaway_id=? AND stars BETWEEN 1 AND 5 "
@@ -1196,7 +1567,6 @@ def manage(admin_token):
                    "pct": int(stars_dist[s] / stars_max * 100)}
                   for s in (5, 4, 3, 2, 1)]
 
-    # участники по дням (последние 7 дней)
     joins = Counter()
     for p in participants:
         j = safe(p, "joined_at") or ""
@@ -1225,6 +1595,9 @@ def manage(admin_token):
 
 @app.route("/manage/<admin_token>/export")
 def export(admin_token):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1238,7 +1611,7 @@ def export(admin_token):
             (gid,)).fetchall(), start=1):
         writer.writerow([i, safe(p, "name") or "Аноним",
                          fmt_dt(safe(p, "joined_at")), safe(p, "device_id")])
-    data = "\ufeff" + buf.getvalue()  # BOM, чтобы Excel понял UTF-8
+    data = "\ufeff" + buf.getvalue()
     resp = app.response_class(data, mimetype="text/csv")
     resp.headers["Content-Disposition"] = f"attachment; filename=participants_{gid}.csv"
     return resp
@@ -1246,6 +1619,9 @@ def export(admin_token):
 
 @app.route("/manage/<admin_token>/edit", methods=["GET", "POST"])
 def edit(admin_token):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1254,6 +1630,11 @@ def edit(admin_token):
         title = request.form.get("title", "").strip()
         if not title:
             flash("Укажите название розыгрыша", "err")
+            return redirect(url_for("edit", admin_token=admin_token))
+        if forbid_text(title) or forbid_text(request.form.get("description", "")) \
+                or forbid_text(request.form.get("prize", "")) \
+                or forbid_text(request.form.get("button_text", "")):
+            flash(FORBIDDEN_MSG, "err")
             return redirect(url_for("edit", admin_token=admin_token))
         end_dt = parse_dt(request.form.get("end_time", ""))
         if end_dt is None or end_dt <= datetime.now():
@@ -1284,6 +1665,9 @@ def edit(admin_token):
 
 @app.route("/manage/<admin_token>/finish", methods=["POST"])
 def finish(admin_token):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1299,6 +1683,9 @@ def finish(admin_token):
 
 @app.route("/manage/<admin_token>/delete", methods=["POST"])
 def delete(admin_token):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1315,6 +1702,9 @@ def delete(admin_token):
 
 @app.route("/manage/<admin_token>/remove/<int:pid>", methods=["POST"])
 def remove(admin_token, pid):
+    r = require_login_redirect()
+    if r:
+        return r
     conn = get_db()
     row = load_by_admin(conn, admin_token)
     if row is None:
@@ -1345,5 +1735,4 @@ def not_found(e):
 
 
 if __name__ == "__main__":
-    # локально — 5000, на хостинге порт подставит платформа через переменную PORT
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
