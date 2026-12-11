@@ -739,6 +739,11 @@ T_BASE = """<!doctype html>
         <button class="btn btn-danger btn-sm btn-inline" type="submit"
                 title="Завершить сессию на этом устройстве">Выйти</button>
       </form>
+      <form method="post" action="{{ url_for('delete_account') }}" style="display:inline;margin:0"
+            onsubmit="return confirm('Удалить аккаунт вместе со всеми розыгрышами, участниками и отзывами? Действие необратимо.')">
+        <button class="btn btn-danger btn-sm btn-inline" type="submit"
+                title="Удалить аккаунт безвозвратно">Удалить аккаунт</button>
+      </form>
     {% else %}
       <a class="btn btn-ghost btn-sm btn-inline" href="{{ url_for('login_page') }}">Войти</a>
     {% endif %}
@@ -1300,6 +1305,28 @@ def logout():
     resp = redirect(url_for("login_page"))
     resp.delete_cookie("rzgrsh_sess")
     flash("Вы вышли из аккаунта", "ok")
+    return resp
+
+
+@app.route("/account/delete", methods=["POST"])
+def delete_account():
+    if not g.user:
+        return redirect(url_for("login_page"))
+    conn = get_db()
+    uid = g.user["id"]
+    # удаляем розыгрыши аккаунта вместе со всеми связанными данными и картинками
+    for r in conn.execute("SELECT id, image FROM giveaways WHERE owner_user_id=?",
+                          (uid,)).fetchall():
+        gid = safe(r, "id")
+        for table in ("participants", "winners", "ratings", "banned"):
+            conn.execute(f"DELETE FROM {table} WHERE giveaway_id=?", (gid,))
+        delete_image(safe(r, "image"))
+    conn.execute("DELETE FROM giveaways WHERE owner_user_id=?", (uid,))
+    conn.execute("DELETE FROM users WHERE id=?", (uid,))
+    conn.commit()
+    resp = redirect(url_for("login_page"))
+    resp.delete_cookie("rzgrsh_sess")
+    flash("Аккаунт и все его розыгрыши удалены", "ok")
     return resp
 
 
